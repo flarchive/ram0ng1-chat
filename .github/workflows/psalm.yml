@@ -1,0 +1,110 @@
+name: Psalm Taint
+
+# Análise de taint (fluxo de dados origem→sink) para PHP — pega SQLi/XSS/
+# path-traversal que as regras de padrão do Semgrep não veem. O CodeQL não
+# cobre PHP; o Psalm taint é o equivalente.
+#
+# BLOQUEANTE desde o início: o baseline foi pré-verificado limpo localmente
+# (psalm 6.x, "No errors found"), então achado novo de taint reprova o PR.
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  schedule:
+    - cron: '0 9 * * 1'  # toda segunda, 09:00 UTC
+  workflow_dispatch:
+
+# default-deny.
+permissions: {}
+
+concurrency:
+  group: psalm-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Ver o comentário equivalente em ci.yml: menos conexões simultâneas contra uma
+  # borda do Packagist em mau estado significa menos chance de topar com ela.
+  COMPOSER_MAX_PARALLEL_HTTP: '6'
+
+jobs:
+  psalm:
+    name: Psalm taint analysis
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write   # upload SARIF
+      actions: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            codeload.github.com:443
+            objects.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            raw.githubusercontent.com:443
+            packagist.org:443
+            repo.packagist.org:443
+            getcomposer.org:443
+            pecl.php.net:443
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962  # v2
+        with:
+          php-version: '8.3'
+          extensions: dom, mbstring, fileinfo, bcmath, intl, simplexml, tokenizer, sodium, pdo_sqlite
+          coverage: none
+          tools: composer:v2
+
+      - name: Resolver dependências (composer update)
+        run: |
+          backoff=(15 30 60 120)
+          for i in 0 1 2 3 4; do
+            composer update --no-interaction --no-progress --prefer-stable --no-scripts && exit 0
+            [ "$i" -eq 4 ] && break
+            echo "::warning::composer falhou (tentativa $((i+1))/5), repetindo em ${backoff[$i]}s"
+            sleep "${backoff[$i]}"
+          done
+          echo "::error::composer não resolveu as dependências em 5 tentativas (~3,75 min). Se o log acusa 502 do repo.packagist.org, é incidente upstream — reexecute o job."
+          exit 1
+
+      # Bloqueante: o exit do psalm é propagado após garantir que o SARIF
+      # exista para upload.
+      #
+      # `--report-show-info=false`: o Psalm 7 passou a levar para o SARIF os
+      # avisos informativos do errorLevel 8 (classe não final, cast redundante,
+      # tipo de constante...), que viravam centenas de alertas "note" no
+      # Code-scanning. Tipagem é papel do PHPStan; aqui só sobe o que é erro de
+      # verdade, taint incluído.
+      - name: Psalm taint analysis
+        run: |
+          set +e
+          vendor/bin/psalm --taint-analysis --report=psalm-taint.sarif --report-show-info=false --no-progress
+          EXIT=$?
+          [ -f psalm-taint.sarif ] || echo '{"version":"2.1.0","runs":[]}' > psalm-taint.sarif
+          ls -l psalm-taint.sarif
+          exit $EXIT
+
+      - name: Upload SARIF — Psalm taint
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea  # v4.39.4
+        with:
+          sarif_file: psalm-taint.sarif
+          category: psalm-taint
+
+      - name: Upload SARIF como artefato
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: psalm-taint-sarif
+          path: psalm-taint.sarif
+          retention-days: 30
+          if-no-files-found: warn
